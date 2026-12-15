@@ -10,6 +10,38 @@ if (!defined('ABSPATH')) {
     exit; // Exit if accessed directly.
 }
 
+function fpm_get_positive_int($value) {
+	if (is_bool($value) || is_float($value) || (!is_string($value) && !is_int($value)) || !preg_match('/^[1-9][0-9]*$/', (string) $value)) {
+		return 0;
+	}
+
+	return absint($value);
+}
+
+function fpm_request_values_are_scalar($keys) {
+	foreach ($keys as $key) {
+		if (isset($_POST[$key]) && !is_scalar($_POST[$key])) {
+			return false;
+		}
+	}
+
+	return true;
+}
+
+function fpm_get_supported_post_types() {
+	return array('jobs', 'events', 'post');
+}
+
+function fpm_get_post_taxonomy($post_type) {
+	$taxonomies = array(
+		'jobs'   => 'jobs_cat',
+		'events' => 'events_cat',
+		'post'   => 'category',
+	);
+
+	return isset($taxonomies[$post_type]) ? $taxonomies[$post_type] : '';
+}
+
 register_activation_hook(__FILE__, 'tp_create_testimonials_table');
 
 function tp_create_testimonials_table() {
@@ -34,7 +66,11 @@ function tp_create_testimonials_table() {
 function enqueue_modal_scripts() {
     wp_enqueue_style('modal-styles', plugin_dir_url(__FILE__) . 'modal.css');
     wp_enqueue_script('modal-scripts', plugin_dir_url(__FILE__) . 'modal.js', ['jquery'], null, true);
-    wp_localize_script('modal-scripts', 'ajaxurl', admin_url('admin-ajax.php'));
+	wp_localize_script('modal-scripts', 'fpm_post_management', array(
+		'ajaxurl'           => admin_url('admin-ajax.php'),
+		'get_post_nonce'    => wp_create_nonce('fpm_get_post_data'),
+		'delete_post_nonce' => wp_create_nonce('fpm_delete_post'),
+	));
 
     wp_enqueue_style('slick-carousel-css', 'https://cdnjs.cloudflare.com/ajax/libs/slick-carousel/1.8.1/slick.min.css');
     wp_enqueue_script('slick-carousel-js', 'https://cdnjs.cloudflare.com/ajax/libs/slick-carousel/1.8.1/slick.min.js', ['jquery'], null, true);
@@ -42,7 +78,9 @@ function enqueue_modal_scripts() {
     wp_enqueue_script('testimonials-js', plugin_dir_url(__FILE__) . 'testimonials.js', ['jquery'], null, true);
     wp_localize_script('testimonials-js', 'tp_testimonials_obj',  [
         'ajaxurl' => admin_url('admin-ajax.php'),
-        'nonce' => wp_create_nonce('tp_testimonials_nonce'),
+		'get_nonce'    => wp_create_nonce('tp_get_testimonial'),
+		'update_nonce' => wp_create_nonce('tp_update_testimonial'),
+		'delete_nonce' => wp_create_nonce('tp_delete_testimonial'),
     ]);
 
     wp_enqueue_script( 'testimonials-js' );

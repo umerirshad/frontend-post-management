@@ -1,5 +1,9 @@
 <?php
 
+if (!defined('ABSPATH')) {
+	exit;
+}
+
 // Display testimonial submission form
 function tp_testimonial_form() {
     if (!is_user_logged_in()) {
@@ -7,13 +11,14 @@ function tp_testimonial_form() {
     }
 
     // Check for the query parameter to display a thank you message
-    if (isset($_GET['testimonial_submitted']) && $_GET['testimonial_submitted'] == 'true') {
+    if (isset($_GET['testimonial_submitted']) && is_scalar($_GET['testimonial_submitted']) && 'true' === sanitize_key(wp_unslash($_GET['testimonial_submitted']))) {
         return '<p>Thank you for your testimonial!</p>';
     }
 
     ob_start();
     ?>
     <form id="testimonial-form" method="post" action="">
+        <?php wp_nonce_field('tp_submit_testimonial', 'tp_testimonial_nonce'); ?>
         <h2>Add Testimonials</h2>
         <input type="text" name="tp_name" placeholder="Your Name" required>
         <input type="text" name="tp_designation" placeholder="Designation" required>
@@ -27,27 +32,46 @@ add_shortcode('testimonial_form', 'tp_testimonial_form');
 
 // Handle testimonial submission
 function tp_handle_testimonial_submission() {
-    if (isset($_POST['tp_submit']) && is_user_logged_in()) {
+    if (isset($_POST['tp_submit'])) {
+        if (!is_user_logged_in()) {
+            wp_die('Authentication required.', 'Forbidden', array('response' => 403));
+        }
+
+        check_admin_referer('tp_submit_testimonial', 'tp_testimonial_nonce');
+
+        if (!fpm_request_values_are_scalar(array('tp_submit', 'tp_name', 'tp_designation', 'tp_message'))) {
+            wp_die('Invalid testimonial data.', 'Bad Request', array('response' => 400));
+        }
+
         global $wpdb;
         $table_name = $wpdb->prefix . 'testimonials';
 
         $user_id = get_current_user_id();
-        $name = sanitize_text_field($_POST['tp_name']);
-        $designation = sanitize_text_field($_POST['tp_designation']);
-        $message = sanitize_textarea_field($_POST['tp_message']);
+        $name = isset($_POST['tp_name']) ? sanitize_text_field(wp_unslash($_POST['tp_name'])) : '';
+        $designation = isset($_POST['tp_designation']) ? sanitize_text_field(wp_unslash($_POST['tp_designation'])) : '';
+        $message = isset($_POST['tp_message']) ? sanitize_textarea_field(wp_unslash($_POST['tp_message'])) : '';
 
-        $wpdb->insert(
+        if ('' === $name || '' === $designation || '' === $message) {
+            wp_die('All testimonial fields are required.', 'Bad Request', array('response' => 400));
+        }
+
+        $inserted = $wpdb->insert(
             $table_name,
             [
                 'user_id' => $user_id,
                 'name' => $name,
                 'designation' => $designation,
                 'message' => $message,
-            ]
+            ],
+            array('%d', '%s', '%s', '%s')
         );
 
+        if (false === $inserted) {
+            wp_die('The testimonial could not be saved.', 'Save Failed', array('response' => 500));
+        }
+
          // Redirect to avoid form resubmission
-         wp_redirect(add_query_arg('testimonial_submitted', 'true', wp_get_referer()));
+         wp_safe_redirect(add_query_arg('testimonial_submitted', 'true', wp_get_referer() ? wp_get_referer() : home_url('/')));
          exit;
     }
 }
@@ -105,13 +129,13 @@ function tp_user_testimonials() {
     <div class="testimonial-heading"><h2>Testimonials</h2></div>
         <?php foreach ($testimonials as $testimonial) : ?>
            
-            <div class="testimonial-item" data-id="<?php echo $testimonial->id; ?>">
+            <div class="testimonial-item" data-id="<?php echo esc_attr($testimonial->id); ?>">
                 <p><?php echo esc_html($testimonial->message); ?></p>
                 <p><strong><?php echo esc_html($testimonial->name); ?></strong></p>
                 <p><strong><?php echo esc_html($testimonial->designation); ?></strong></p>
                 
-                <a href="#" class="edit-testimonial" data-id="<?php echo $testimonial->id; ?>">Edit</a>
-                <a href="#" class="delete-testimonial" data-id="<?php echo $testimonial->id; ?>">Delete</a>
+                <a href="#" class="edit-testimonial" data-id="<?php echo esc_attr($testimonial->id); ?>">Edit</a>
+                <a href="#" class="delete-testimonial" data-id="<?php echo esc_attr($testimonial->id); ?>">Delete</a>
             </div>
         <?php endforeach; ?>
     </div>
@@ -145,24 +169,35 @@ add_shortcode('user_testimonials', 'tp_user_testimonials');
 
 // Handle testimonial update
 function tp_handle_testimonial_update() {
-   // var_dump($_POST['frmData']);
-    if (!isset($_POST['nonce']) || !wp_verify_nonce($_POST['nonce'], 'tp_testimonials_nonce')) {
-        wp_send_json_error('Nonce verification failed');
+    if (!check_ajax_referer('tp_update_testimonial', 'nonce', false)) {
+        wp_send_json_error('Invalid security token', 403);
     }
 
-    if (!isset($_POST['tp_edit_name']) && !isset($_POST['tp_edit_designation']) ) {
-        wp_send_json_error('Missing tp_update parameter');
+    if (!is_user_logged_in()) {
+        wp_send_json_error('Authentication required', 401);
     }
 
-    if (is_user_logged_in()) {
+    if (!fpm_request_values_are_scalar(array('tp_testimonial_id', 'tp_edit_name', 'tp_edit_designation', 'tp_edit_message'))) {
+        wp_send_json_error('Invalid testimonial data', 400);
+    }
+
+    $testimonial_id = fpm_get_positive_int(isset($_POST['tp_testimonial_id']) ? wp_unslash($_POST['tp_testimonial_id']) : '');
+    $name = isset($_POST['tp_edit_name']) ? sanitize_text_field(wp_unslash($_POST['tp_edit_name'])) : '';
+    $designation = isset($_POST['tp_edit_designation']) ? sanitize_text_field(wp_unslash($_POST['tp_edit_designation'])) : '';
+    $message = isset($_POST['tp_edit_message']) ? sanitize_textarea_field(wp_unslash($_POST['tp_edit_message'])) : '';
+
+    if (!$testimonial_id || '' === $name || '' === $designation || '' === $message) {
+        wp_send_json_error('Invalid testimonial data', 400);
+    }
+
         global $wpdb;
         $table_name = $wpdb->prefix . 'testimonials';
 
-        $testimonial_id = intval($_POST['tp_testimonial_id']);
         $user_id = get_current_user_id();
-        $name = sanitize_text_field($_POST['tp_edit_name']);
-        $designation = sanitize_text_field($_POST['tp_edit_designation']);
-        $message = sanitize_textarea_field($_POST['tp_edit_message']);
+        $owned_testimonial = $wpdb->get_var($wpdb->prepare("SELECT id FROM $table_name WHERE id = %d AND user_id = %d", $testimonial_id, $user_id));
+        if (!$owned_testimonial) {
+            wp_send_json_error('Testimonial not found or permission denied', 404);
+        }
 
         $updated = $wpdb->update(
             $table_name,
@@ -180,25 +215,30 @@ function tp_handle_testimonial_update() {
         if ($updated !== false) {
             wp_send_json_success('Testimonial updated successfully');
         } else {
-            wp_send_json_error('Error updating testimonial: ' . $wpdb->last_error);
+            wp_send_json_error('The testimonial could not be updated.', 500);
         }
-    } else {
-        wp_send_json_error('Invalid request');
-    }
-    wp_die();
 }
 add_action('wp_ajax_tp_handle_testimonial_update', 'tp_handle_testimonial_update');
 
 
 // AJAX handler to fetch testimonial data
 function tp_get_testimonial() {
-    check_ajax_referer('tp_testimonials_nonce', 'nonce');
+    if (!check_ajax_referer('tp_get_testimonial', 'nonce', false)) {
+        wp_send_json_error('Invalid security token', 403);
+    }
+
+    if (!is_user_logged_in()) {
+        wp_send_json_error('Authentication required', 401);
+    }
 
     if (!isset($_POST['testimonial_id'])) {
         wp_send_json_error('Testimonial ID is required');
     }
 
-    $testimonial_id = intval($_POST['testimonial_id']);
+    $testimonial_id = fpm_get_positive_int(wp_unslash($_POST['testimonial_id']));
+    if (!$testimonial_id) {
+        wp_send_json_error('Invalid testimonial ID', 400);
+    }
     $user_id = get_current_user_id();
     global $wpdb;
     $table_name = $wpdb->prefix . 'testimonials';
@@ -214,16 +254,29 @@ add_action('wp_ajax_tp_get_testimonial', 'tp_get_testimonial');
 
 
 function tp_delete_testimonial() {
-    if (is_user_logged_in() && isset($_POST['id'])) {
+    if (!check_ajax_referer('tp_delete_testimonial', 'nonce', false)) {
+        wp_send_json_error('Invalid security token', 403);
+    }
+
+    if (!is_user_logged_in()) {
+        wp_send_json_error('Authentication required', 401);
+    }
+
+    $id = fpm_get_positive_int(isset($_POST['id']) ? wp_unslash($_POST['id']) : '');
+    if (!$id) {
+        wp_send_json_error('Invalid testimonial ID', 400);
+    }
+
         global $wpdb;
         $user_id = get_current_user_id();
-        $id = intval($_POST['id']);
 
         $table_name = $wpdb->prefix . 'testimonials';
-        $wpdb->delete($table_name, ['id' => $id, 'user_id' => $user_id]);
+        $deleted = $wpdb->delete($table_name, ['id' => $id, 'user_id' => $user_id], ['%d', '%d']);
 
-        echo 'Testimonial deleted successfully';
-    }
-    wp_die();
+        if (1 !== $deleted) {
+            wp_send_json_error('Testimonial not found or permission denied', 404);
+        }
+
+        wp_send_json_success('Testimonial deleted successfully');
 }
 add_action('wp_ajax_tp_delete_testimonial', 'tp_delete_testimonial');
