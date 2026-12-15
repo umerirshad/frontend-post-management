@@ -6,11 +6,12 @@ jQuery(document).ready(function($) {
         var modal = $('#editPostModal');
 
         $.ajax({
-            url: ajaxurl,
+            url: fpm_post_management.ajaxurl,
             type: 'POST',
             data: {
                 action: 'get_post_data',
-                post_id: postId
+                post_id: postId,
+                nonce: fpm_post_management.get_post_nonce
             },
             success: function(response) {
                 if (response.success) {
@@ -62,11 +63,12 @@ jQuery(document).ready(function($) {
             var postItem = $(this).closest('tr');
 
             $.ajax({
-                url: ajaxurl,
+                url: fpm_post_management.ajaxurl,
                 type: 'POST',
                 data: {
                     action: 'delete_post',
-                    post_id: postId
+                    post_id: postId,
+                    nonce: fpm_post_management.delete_post_nonce
                 },
                 success: function(response) {
                     if (response.success) {

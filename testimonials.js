@@ -9,7 +9,7 @@ jQuery(document).ready(function($) {
         $.post(tp_testimonials_obj.ajaxurl, {
             action: 'tp_get_testimonial',
             testimonial_id: id,
-            nonce: tp_testimonials_obj.nonce
+            nonce: tp_testimonials_obj.get_nonce
         }, function(response) {
             if (response.success) {
                 var testimonial = response.data;
@@ -41,8 +41,7 @@ jQuery(document).ready(function($) {
         let udesign = $('#tp_edit_designation').val();
         let umsg = $('#tp_edit_message').val();
 
-        var formData = $(this).serialize();
-        $.post(tp_testimonials_obj.ajaxurl, {action: 'tp_handle_testimonial_update',tp_testimonial_id: uid, tp_edit_name: uname, tp_edit_designation: udesign,tp_edit_message:umsg,nonce: tp_testimonials_obj.nonce}, function(response) {
+        $.post(tp_testimonials_obj.ajaxurl, {action: 'tp_handle_testimonial_update',tp_testimonial_id: uid, tp_edit_name: uname, tp_edit_designation: udesign,tp_edit_message:umsg,nonce: tp_testimonials_obj.update_nonce}, function(response) {
             if (response.success) {
                 alert('Testimonial updated successfully');
                 location.reload(); // or update UI accordingly
@@ -64,14 +63,18 @@ jQuery(document).ready(function($) {
         if (confirm('Are you sure you want to delete this testimonial?')) {
             var id = $(this).data('id');
             $.post(
-                ajaxurl,
+                tp_testimonials_obj.ajaxurl,
                 {
                     action: 'tp_delete_testimonial',
-                    id: id
+                    id: id,
+                    nonce: tp_testimonials_obj.delete_nonce
                 },
                 function(response) {
-                    alert(response);
-                    location.reload();
+                    if (response.success) {
+                        location.reload();
+                    } else {
+                        alert('Failed to delete the testimonial.');
+                    }
                 }
             );
         }
