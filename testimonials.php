@@ -4,6 +4,24 @@ if (!defined('ABSPATH')) {
 	exit;
 }
 
+/**
+ * Remove common ASCII and Unicode whitespace from the edges of a testimonial value.
+ *
+ * Internal whitespace, including message line breaks, is preserved.
+ *
+ * @param string $value Sanitized testimonial value.
+ * @return string Trimmed testimonial value.
+ */
+function tp_trim_testimonial_value($value) {
+	if (!is_string($value)) {
+		return '';
+	}
+
+	$trimmed = preg_replace('/\A[\s\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]+|[\s\x{00A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}]+\z/u', '', $value);
+
+	return null === $trimmed ? trim($value) : $trimmed;
+}
+
 // Display testimonial submission form
 function tp_testimonial_form() {
     if (!is_user_logged_in()) {
@@ -47,9 +65,9 @@ function tp_handle_testimonial_submission() {
         $table_name = $wpdb->prefix . 'testimonials';
 
         $user_id = get_current_user_id();
-        $name = isset($_POST['tp_name']) ? sanitize_text_field(wp_unslash($_POST['tp_name'])) : '';
-        $designation = isset($_POST['tp_designation']) ? sanitize_text_field(wp_unslash($_POST['tp_designation'])) : '';
-        $message = isset($_POST['tp_message']) ? sanitize_textarea_field(wp_unslash($_POST['tp_message'])) : '';
+		$name = isset($_POST['tp_name']) ? tp_trim_testimonial_value(sanitize_text_field(wp_unslash($_POST['tp_name']))) : '';
+		$designation = isset($_POST['tp_designation']) ? tp_trim_testimonial_value(sanitize_text_field(wp_unslash($_POST['tp_designation']))) : '';
+		$message = isset($_POST['tp_message']) ? tp_trim_testimonial_value(sanitize_textarea_field(wp_unslash($_POST['tp_message']))) : '';
 
         if ('' === $name || '' === $designation || '' === $message) {
             wp_die('All testimonial fields are required.', 'Bad Request', array('response' => 400));
@@ -82,6 +100,15 @@ function tp_display_testimonials() {
     global $wpdb;
     $table_name = $wpdb->prefix . 'testimonials';
     $testimonials = $wpdb->get_results("SELECT * FROM $table_name");
+
+    if ('' !== $wpdb->last_error) {
+        error_log('Frontend Post Management: public testimonial read failed.');
+        return '<p>Testimonials could not be loaded. Please try again later.</p>';
+    }
+
+    if (null === $testimonials) {
+        $testimonials = array();
+    }
 
     ob_start();
     ?>
@@ -122,6 +149,15 @@ function tp_user_testimonials() {
     $user_id = get_current_user_id();
     $table_name = $wpdb->prefix . 'testimonials';
     $testimonials = $wpdb->get_results($wpdb->prepare("SELECT * FROM $table_name WHERE user_id = %d", $user_id));
+
+    if ('' !== $wpdb->last_error) {
+        error_log('Frontend Post Management: current-user testimonial read failed.');
+        return '<p>Testimonials could not be loaded. Please try again later.</p>';
+    }
+
+    if (null === $testimonials) {
+        $testimonials = array();
+    }
 
     ob_start();
     ?>
@@ -182,9 +218,9 @@ function tp_handle_testimonial_update() {
     }
 
     $testimonial_id = fpm_get_positive_int(isset($_POST['tp_testimonial_id']) ? wp_unslash($_POST['tp_testimonial_id']) : '');
-    $name = isset($_POST['tp_edit_name']) ? sanitize_text_field(wp_unslash($_POST['tp_edit_name'])) : '';
-    $designation = isset($_POST['tp_edit_designation']) ? sanitize_text_field(wp_unslash($_POST['tp_edit_designation'])) : '';
-    $message = isset($_POST['tp_edit_message']) ? sanitize_textarea_field(wp_unslash($_POST['tp_edit_message'])) : '';
+	$name = isset($_POST['tp_edit_name']) ? tp_trim_testimonial_value(sanitize_text_field(wp_unslash($_POST['tp_edit_name']))) : '';
+	$designation = isset($_POST['tp_edit_designation']) ? tp_trim_testimonial_value(sanitize_text_field(wp_unslash($_POST['tp_edit_designation']))) : '';
+	$message = isset($_POST['tp_edit_message']) ? tp_trim_testimonial_value(sanitize_textarea_field(wp_unslash($_POST['tp_edit_message']))) : '';
 
     if (!$testimonial_id || '' === $name || '' === $designation || '' === $message) {
         wp_send_json_error('Invalid testimonial data', 400);
@@ -195,7 +231,12 @@ function tp_handle_testimonial_update() {
 
         $user_id = get_current_user_id();
         $owned_testimonial = $wpdb->get_var($wpdb->prepare("SELECT id FROM $table_name WHERE id = %d AND user_id = %d", $testimonial_id, $user_id));
-        if (!$owned_testimonial) {
+        if ('' !== $wpdb->last_error) {
+            error_log('Frontend Post Management: testimonial ownership read failed during update.');
+            wp_send_json_error('The testimonial could not be verified. Please try again.', 500);
+        }
+
+        if (null === $owned_testimonial || false === $owned_testimonial) {
             wp_send_json_error('Testimonial not found or permission denied', 404);
         }
 
@@ -232,7 +273,7 @@ function tp_get_testimonial() {
     }
 
     if (!isset($_POST['testimonial_id'])) {
-        wp_send_json_error('Testimonial ID is required');
+        wp_send_json_error('Testimonial ID is required', 400);
     }
 
     $testimonial_id = fpm_get_positive_int(wp_unslash($_POST['testimonial_id']));
@@ -244,7 +285,12 @@ function tp_get_testimonial() {
     $table_name = $wpdb->prefix . 'testimonials';
     $testimonial = $wpdb->get_row($wpdb->prepare("SELECT * FROM $table_name WHERE id = %d AND user_id = %d", $testimonial_id, $user_id));
 
-    if ($testimonial) {
+    if ('' !== $wpdb->last_error) {
+        error_log('Frontend Post Management: individual testimonial read failed.');
+        wp_send_json_error('Testimonials could not be loaded. Please try again.', 500);
+    }
+
+    if (null !== $testimonial && false !== $testimonial) {
         wp_send_json_success($testimonial);
     } else {
         wp_send_json_error('Testimonial not found or you do not have permission to access it');
@@ -273,10 +319,20 @@ function tp_delete_testimonial() {
         $table_name = $wpdb->prefix . 'testimonials';
         $deleted = $wpdb->delete($table_name, ['id' => $id, 'user_id' => $user_id], ['%d', '%d']);
 
-        if (1 !== $deleted) {
+		if (false === $deleted) {
+			error_log('Frontend Post Management: testimonial deletion failed.');
+			wp_send_json_error('The testimonial could not be deleted. Please try again.', 500);
+		}
+
+		if (0 === $deleted) {
             wp_send_json_error('Testimonial not found or permission denied', 404);
         }
 
-        wp_send_json_success('Testimonial deleted successfully');
+		if (is_int($deleted) && $deleted > 0) {
+			wp_send_json_success('Testimonial deleted successfully');
+		}
+
+		error_log('Frontend Post Management: testimonial deletion returned an unexpected result.');
+		wp_send_json_error('The testimonial could not be deleted. Please try again.', 500);
 }
 add_action('wp_ajax_tp_delete_testimonial', 'tp_delete_testimonial');
