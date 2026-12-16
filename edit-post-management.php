@@ -78,6 +78,8 @@ function add_modal_form() {
                 <label for="edit_featured_image">Featured Image</label>
                 <input type="file" id="edit_featured_image" name="featured_image" />
 
+                <p id="edit_acf_unavailable_notice" class="acf-unavailable-notice" role="status" hidden></p>
+
    <!-- ACF Fields for Events -->
    <div id="edit_acf_fields_events" class="edit_acf_fields">
                     <label for="edit_time_of_event">Time Of Event</label>
@@ -122,6 +124,132 @@ function add_modal_form() {
 }
 add_action('wp_footer', 'add_modal_form');
 
+/**
+ * Remove a file created by the current featured-image upload request.
+ *
+ * @param string $file_path Absolute path returned by WordPress upload handling.
+ * @return void
+ */
+function fpm_cleanup_featured_image_file($file_path) {
+	if (!is_string($file_path) || '' === $file_path || !file_exists($file_path) || !function_exists('wp_delete_file')) {
+		return;
+	}
+
+	wp_delete_file($file_path);
+	if (file_exists($file_path)) {
+		error_log('Frontend Post Management: featured-image file cleanup failed.');
+	}
+}
+
+/**
+ * Remove an attachment and files created by the current featured-image request.
+ *
+ * @param int    $attachment_id   Newly created attachment ID.
+ * @param string $original_file   Absolute path returned by upload handling.
+ * @param array  $attachment_data Generated metadata, when available.
+ * @return void
+ */
+function fpm_cleanup_featured_image_attachment($attachment_id, $original_file, $attachment_data = array()) {
+	$attachment_id = absint($attachment_id);
+	if ($attachment_id) {
+		wp_delete_attachment($attachment_id, true);
+		if (get_post($attachment_id)) {
+			error_log('Frontend Post Management: featured-image attachment cleanup failed.');
+		}
+	}
+
+	if (is_array($attachment_data) && isset($attachment_data['sizes']) && is_array($attachment_data['sizes']) && is_string($original_file)) {
+		$directory = dirname($original_file);
+		foreach ($attachment_data['sizes'] as $size_data) {
+			if (is_array($size_data) && isset($size_data['file']) && is_string($size_data['file'])) {
+				fpm_cleanup_featured_image_file(trailingslashit($directory) . basename($size_data['file']));
+			}
+		}
+	}
+
+	fpm_cleanup_featured_image_file($original_file);
+}
+
+/**
+ * Get verified ACF field definitions without loading field values.
+ *
+ * @param array $field_names Field names to inspect.
+ * @param int   $post_id    Post ID.
+ * @return array
+ */
+function fpm_get_acf_field_definitions($field_names, $post_id) {
+	$definitions = array();
+	if (!function_exists('get_field_object') || !is_array($field_names)) {
+		return $definitions;
+	}
+
+	foreach ($field_names as $field_name) {
+		$field = get_field_object($field_name, $post_id, false, false);
+		if (is_array($field) && isset($field['type']) && is_string($field['type']) && '' !== $field['type']) {
+			$definitions[$field_name] = $field;
+		}
+	}
+
+	return $definitions;
+}
+
+/**
+ * Compare an ACF value with the value submitted for a known scalar field.
+ *
+ * @param string $field_type Field type from ACF metadata.
+ * @param mixed  $expected   Submitted value.
+ * @param mixed  $actual     Persisted raw value.
+ * @return bool
+ */
+function fpm_acf_values_match($field_type, $expected, $actual) {
+	if (in_array($field_type, array('true_false'), true)) {
+		return (bool) $expected === (bool) $actual;
+	}
+
+	if (in_array($field_type, array('number', 'range'), true) && is_numeric($expected) && is_numeric($actual)) {
+		return (float) $expected === (float) $actual;
+	}
+
+	if (is_scalar($expected) && is_scalar($actual)) {
+		return (string) $expected === (string) $actual;
+	}
+
+	if ('' === $expected && (null === $actual || false === $actual)) {
+		return true;
+	}
+
+	return $expected === $actual;
+}
+
+/**
+ * Update an ACF field and verify the persisted raw value.
+ *
+ * ACF may return false when the submitted value is unchanged, so persistence
+ * is verified instead of treating the return value alone as a failure.
+ *
+ * @param string $field_name Field name.
+ * @param mixed  $value      Sanitized value.
+ * @param int    $post_id    Post ID.
+ * @param string $field_type Field type from ACF metadata.
+ * @return bool
+ */
+function fpm_update_acf_field_verified($field_name, $value, $post_id, $field_type) {
+	$update_result = update_field($field_name, $value, $post_id);
+	if (!is_bool($update_result) && !is_int($update_result)) {
+		error_log('Frontend Post Management: ACF field update returned an unexpected result.');
+		return false;
+	}
+
+	$persisted_value = get_field($field_name, $post_id, false);
+
+	if (!fpm_acf_values_match($field_type, $value, $persisted_value)) {
+		error_log('Frontend Post Management: ACF field persistence verification failed.');
+		return false;
+	}
+
+	return true;
+}
+
 // Handle the AJAX request to get post data
 function get_post_data() {
 	if (!check_ajax_referer('fpm_get_post_data', 'nonce', false)) {
@@ -144,20 +272,25 @@ function get_post_data() {
 
 	$post_type = $post->post_type;
 	$acf_fields = array();
-	if ('events' === $post_type && function_exists('get_field')) {
-		$acf_fields = array(
-			'time_of_event' => get_field('time_of_event', $post_id),
-			'date_of_event' => get_field('date_of_event', $post_id),
-			'event_access' => get_field('event_access', $post_id),
-			'link' => get_field('link', $post_id),
-		);
-	} elseif ('jobs' === $post_type && function_exists('get_field')) {
-		$acf_fields = array(
-			'location' => get_field('location', $post_id),
-			'duration' => get_field('duration', $post_id),
-			'rate_range' => get_field('rate_range', $post_id),
-			'how_to_apply' => get_field('how_to_apply', $post_id),
-		);
+	$acf_field_types = array();
+	$acf_date_return_formats = array();
+	$acf_available = function_exists('get_field') && function_exists('update_field') && function_exists('get_field_object');
+	if ('events' === $post_type && $acf_available) {
+		$field_names = array('time_of_event', 'date_of_event', 'event_access', 'link');
+		$definitions = fpm_get_acf_field_definitions($field_names, $post_id);
+	} elseif ('jobs' === $post_type && $acf_available) {
+		$field_names = array('location', 'duration', 'rate_range', 'how_to_apply');
+		$definitions = fpm_get_acf_field_definitions($field_names, $post_id);
+	} else {
+		$field_names = array();
+		$definitions = array();
+	}
+	foreach ($definitions as $field_name => $definition) {
+		$acf_fields[$field_name] = get_field($field_name, $post_id);
+		$acf_field_types[$field_name] = $definition['type'];
+		if ('date_of_event' === $field_name && isset($definition['return_format']) && is_string($definition['return_format'])) {
+			$acf_date_return_formats[$field_name] = $definition['return_format'];
+		}
 	}
 
 	$taxonomy = fpm_get_post_taxonomy($post_type);
@@ -174,7 +307,10 @@ function get_post_data() {
 		'post_content' => $post->post_content,
 		'post_category' => $post_category,
 		'post_type' => $post_type,
+		'acf_available' => $acf_available,
 		'acf_fields' => $acf_fields,
+		'acf_field_types' => $acf_field_types,
+		'acf_date_return_formats' => $acf_date_return_formats,
 		'categories' => $categories,
 	));
 }
@@ -210,6 +346,29 @@ function handle_edit_post_submission() {
 		$post_title = isset($_POST['post_title']) ? sanitize_text_field(wp_unslash($_POST['post_title'])) : '';
 		$post_content = isset($_POST['post_content']) ? wp_kses_post(wp_unslash($_POST['post_content'])) : '';
 		$post_category = fpm_get_positive_int(isset($_POST['post_category']) ? wp_unslash($_POST['post_category']) : '');
+		$date_of_event = null;
+		$acf_field_names = 'events' === $post->post_type ? array('time_of_event', 'date_of_event', 'event_access', 'link') : ('jobs' === $post->post_type ? array('location', 'duration', 'rate_range', 'how_to_apply') : array());
+		$acf_definitions = fpm_get_acf_field_definitions($acf_field_names, $post_id);
+		$date_field_type = isset($acf_definitions['date_of_event']['type']) && is_string($acf_definitions['date_of_event']['type']) ? $acf_definitions['date_of_event']['type'] : '';
+		if ('date_picker' === $date_field_type && isset($_POST['date_of_event'])) {
+			$date_of_event = sanitize_text_field(wp_unslash($_POST['date_of_event']));
+			if ('' !== $date_of_event) {
+				if (preg_match('/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/', $date_of_event)) {
+					$date_object = DateTime::createFromFormat('!Y-m-d', $date_of_event);
+					if (!$date_object || $date_object->format('Y-m-d') !== $date_of_event) {
+						wp_die('Invalid event date.', 'Bad Request', array('response' => 400));
+					}
+					$date_of_event = $date_object->format('Ymd');
+				} elseif (preg_match('/^[0-9]{8}$/', $date_of_event)) {
+					$date_object = DateTime::createFromFormat('!Ymd', $date_of_event);
+					if (!$date_object || $date_object->format('Ymd') !== $date_of_event) {
+						wp_die('Invalid event date.', 'Bad Request', array('response' => 400));
+					}
+				} else {
+					wp_die('Invalid event date.', 'Bad Request', array('response' => 400));
+				}
+			}
+		}
 		$taxonomy = fpm_get_post_taxonomy($post->post_type);
 		$term = null;
 		if ($post_category) {
@@ -240,31 +399,48 @@ function handle_edit_post_submission() {
         // Update ACF fields based on post type
         $post_type = get_post_type($post_id);
 
+		// ACF returns false when a value is unchanged; do not treat that valid result as a failure.
 		if ('events' === $post_type && function_exists('update_field')) {
-            if (isset($_POST['time_of_event'])) {
-				update_field('time_of_event', sanitize_text_field(wp_unslash($_POST['time_of_event'])), $post_id);
+			if (isset($_POST['time_of_event']) && isset($acf_definitions['time_of_event'])) {
+				if (!fpm_update_acf_field_verified('time_of_event', sanitize_text_field(wp_unslash($_POST['time_of_event'])), $post_id, $acf_definitions['time_of_event']['type'])) {
+					wp_die('The post fields were updated, but the event details could not be saved. Please verify the post.', 'Update Failed', array('response' => 500));
+				}
             }
-            if (isset($_POST['date_of_event'])) {
-				update_field('date_of_event', sanitize_text_field(wp_unslash($_POST['date_of_event'])), $post_id);
+			if (isset($_POST['date_of_event']) && 'date_picker' === $date_field_type) {
+				if (!fpm_update_acf_field_verified('date_of_event', $date_of_event, $post_id, $date_field_type)) {
+					wp_die('The post fields were updated, but the event date could not be saved. Please verify the post.', 'Update Failed', array('response' => 500));
+				}
             }
-            if (isset($_POST['event_access'])) {
-				update_field('event_access', sanitize_text_field(wp_unslash($_POST['event_access'])), $post_id);
+			if (isset($_POST['event_access']) && isset($acf_definitions['event_access'])) {
+				if (!fpm_update_acf_field_verified('event_access', sanitize_text_field(wp_unslash($_POST['event_access'])), $post_id, $acf_definitions['event_access']['type'])) {
+					wp_die('The post fields were updated, but the event access could not be saved. Please verify the post.', 'Update Failed', array('response' => 500));
+				}
             }
-            if (isset($_POST['link'])) {
-				update_field('link', esc_url_raw(wp_unslash($_POST['link'])), $post_id);
+			if (isset($_POST['link']) && isset($acf_definitions['link'])) {
+				if (!fpm_update_acf_field_verified('link', esc_url_raw(wp_unslash($_POST['link'])), $post_id, $acf_definitions['link']['type'])) {
+					wp_die('The post fields were updated, but the event link could not be saved. Please verify the post.', 'Update Failed', array('response' => 500));
+				}
             }
 		} elseif ('jobs' === $post_type && function_exists('update_field')) {
-            if (isset($_POST['location'])) {
-				update_field('location', sanitize_text_field(wp_unslash($_POST['location'])), $post_id);
+			if (isset($_POST['location']) && isset($acf_definitions['location'])) {
+				if (!fpm_update_acf_field_verified('location', sanitize_text_field(wp_unslash($_POST['location'])), $post_id, $acf_definitions['location']['type'])) {
+					wp_die('The post fields were updated, but the job location could not be saved. Please verify the post.', 'Update Failed', array('response' => 500));
+				}
             }
-            if (isset($_POST['duration'])) {
-				update_field('duration', sanitize_text_field(wp_unslash($_POST['duration'])), $post_id);
+			if (isset($_POST['duration']) && isset($acf_definitions['duration'])) {
+				if (!fpm_update_acf_field_verified('duration', sanitize_text_field(wp_unslash($_POST['duration'])), $post_id, $acf_definitions['duration']['type'])) {
+					wp_die('The post fields were updated, but the job duration could not be saved. Please verify the post.', 'Update Failed', array('response' => 500));
+				}
             }
-            if (isset($_POST['rate_range'])) {
-				update_field('rate_range', sanitize_text_field(wp_unslash($_POST['rate_range'])), $post_id);
+			if (isset($_POST['rate_range']) && isset($acf_definitions['rate_range'])) {
+				if (!fpm_update_acf_field_verified('rate_range', sanitize_text_field(wp_unslash($_POST['rate_range'])), $post_id, $acf_definitions['rate_range']['type'])) {
+					wp_die('The post fields were updated, but the job rate range could not be saved. Please verify the post.', 'Update Failed', array('response' => 500));
+				}
             }
-            if (isset($_POST['how_to_apply'])) {
-				update_field('how_to_apply', sanitize_text_field(wp_unslash($_POST['how_to_apply'])), $post_id);
+			if (isset($_POST['how_to_apply']) && isset($acf_definitions['how_to_apply'])) {
+				if (!fpm_update_acf_field_verified('how_to_apply', sanitize_text_field(wp_unslash($_POST['how_to_apply'])), $post_id, $acf_definitions['how_to_apply']['type'])) {
+					wp_die('The post fields were updated, but the job application details could not be saved. Please verify the post.', 'Update Failed', array('response' => 500));
+				}
             }
         }
 
@@ -291,7 +467,7 @@ function handle_edit_post_submission() {
 				$upload_overrides = array('test_form' => false, 'mimes' => array('jpg|jpeg|jpe' => 'image/jpeg', 'png' => 'image/png', 'gif' => 'image/gif', 'webp' => 'image/webp'));
 				$movefile = wp_handle_upload($uploadedfile, $upload_overrides);
 
-				if ($movefile && !isset($movefile['error'])) {
+				if (is_array($movefile) && !isset($movefile['error']) && isset($movefile['file'], $movefile['url'], $movefile['type']) && is_string($movefile['file']) && is_string($movefile['url']) && is_string($movefile['type']) && '' !== $movefile['file'] && '' !== $movefile['url'] && '' !== $movefile['type']) {
 					$attachment = array(
 						'guid' => $movefile['url'],
 						'post_mime_type' => $movefile['type'],
@@ -300,19 +476,46 @@ function handle_edit_post_submission() {
 						'post_status' => 'inherit',
 					);
 
-					$attachment_id = wp_insert_attachment($attachment, $movefile['file'], $post_id);
-					if (is_wp_error($attachment_id) || !$attachment_id) {
-						wp_die('The uploaded image could not be attached.', 'Upload Failed', array('response' => 500));
+					$attachment_id = wp_insert_attachment($attachment, $movefile['file'], $post_id, true);
+					if (is_wp_error($attachment_id) || !is_int($attachment_id) || $attachment_id <= 0) {
+						error_log('Frontend Post Management: featured-image attachment creation failed.');
+						fpm_cleanup_featured_image_file($movefile['file']);
+						wp_die('The post fields were updated, but the featured image could not be attached. Please verify the post before trying again.', 'Upload Failed', array('response' => 500));
 					}
 					require_once(ABSPATH . 'wp-admin/includes/image.php');
 					$attach_data = wp_generate_attachment_metadata($attachment_id, $movefile['file']);
-					if (!empty($attach_data)) {
-						wp_update_attachment_metadata($attachment_id, $attach_data);
+					if (!is_array($attach_data) || empty($attach_data)) {
+						error_log('Frontend Post Management: featured-image metadata generation failed.');
+						fpm_cleanup_featured_image_attachment($attachment_id, $movefile['file'], is_array($attach_data) ? $attach_data : array());
+						wp_die('The post fields were updated, but the featured-image metadata could not be generated. Please verify the post before trying again.', 'Upload Failed', array('response' => 500));
 					}
 
+					wp_update_attachment_metadata($attachment_id, $attach_data);
+					$stored_metadata = wp_get_attachment_metadata($attachment_id);
+					if (!is_array($stored_metadata) || empty($stored_metadata)) {
+						error_log('Frontend Post Management: featured-image metadata persistence failed.');
+						fpm_cleanup_featured_image_attachment($attachment_id, $movefile['file'], $attach_data);
+						wp_die('The post fields were updated, but the featured-image metadata could not be saved. Please verify the post before trying again.', 'Upload Failed', array('response' => 500));
+					}
+
+					$previous_thumbnail_id = (int) get_post_thumbnail_id($post_id);
 					set_post_thumbnail($post_id, $attachment_id);
+					$current_thumbnail_id = (int) get_post_thumbnail_id($post_id);
+					if ($current_thumbnail_id !== (int) $attachment_id) {
+						if ($previous_thumbnail_id && $current_thumbnail_id !== $previous_thumbnail_id) {
+							set_post_thumbnail($post_id, $previous_thumbnail_id);
+							$current_thumbnail_id = (int) get_post_thumbnail_id($post_id);
+						}
+
+						if ($current_thumbnail_id !== (int) $attachment_id) {
+							error_log('Frontend Post Management: featured-image assignment failed.');
+							fpm_cleanup_featured_image_attachment($attachment_id, $movefile['file'], $attach_data);
+							wp_die('The post fields were updated, but the featured image could not be assigned. Please verify the post before trying again.', 'Upload Failed', array('response' => 500));
+						}
+					}
 				} else {
-					wp_die('The uploaded image could not be processed.', 'Upload Failed', array('response' => 400));
+					error_log('Frontend Post Management: featured-image upload handling failed.');
+					wp_die('The post fields were updated, but the featured image could not be processed. Please verify the post before trying again.', 'Upload Failed', array('response' => 400));
 				}
 			}
 		}
